@@ -1000,6 +1000,128 @@ test_own_and_absent_slot_claims_still_tear_down() {
   pass "fm-teardown: a task's own slot claim, and an unclaimed slot, both still tear down"
 }
 
+# Two task records naming one pool slot, where the slot's own claim names one of
+# them: the slot was returned or reassigned and a later task took it while the
+# older finished record still names that path. The claim settles which record
+# is stale, so each record tears down by its own ownership determination instead
+# of each refusing on the other.
+write_slot_record() {  # <case> <id>
+  local dir=$1 id=$2
+  fm_write_meta "$dir/home/state/$id.meta" \
+    "window=firstmate:fm-$id" "endpoint_task_id=$id" \
+    "worktree=$dir/worktree" "project=$dir/project" "kind=scout"
+}
+
+run_case_capture() {  # <case> <id>; sets RUN_RC
+  local dir=$1 id=$2
+  : > "$dir/runtime.log"
+  set +e
+  run_case "$dir" "$id" > "$dir/stdout" 2> "$dir/stderr"
+  RUN_RC=$?
+  set -e
+}
+
+test_claimed_slot_collision_tears_down_each_record_by_the_claim() {
+  local dir stale=stale-task owner=owner-task worker
+
+  # Stale record first: it is cleaned up without touching the slot, while the
+  # owner's live worker, copy, claim, and record all survive.
+  dir=$(make_case slot-claimed-collision-stale-first)
+  mark_case_as_treehouse_pool "$dir"
+  write_slot_record "$dir" "$stale"
+  write_slot_record "$dir" "$owner"
+  claim_pool_slot "$dir" "$owner"
+  ( cd "$dir/worktree" && exec sleep 30 ) &
+  worker=$!
+  run_case_capture "$dir" "$stale"
+  [ "$RUN_RC" -eq 0 ] || fail "stale record naming a slot claimed by the other record refused: $(cat "$dir/stderr")"
+  kill -0 "$worker" 2>/dev/null || fail "stale-record teardown killed the claimed owner's worker"
+  assert_present "$dir/worktree/sentinel" "stale-record teardown reset the claimed owner's copy"
+  assert_present "$dir/home/state/$owner.meta" "stale-record teardown removed the owner's record"
+  assert_reassigned_slot_left_alone "$dir" "$stale" "$owner" "stale record beside the claimed owner"
+  kill "$worker" 2>/dev/null || true
+  wait "$worker" 2>/dev/null || true
+  # The owner then tears down normally and returns its slot.
+  run_case_capture "$dir" "$owner"
+  [ "$RUN_RC" -eq 0 ] || fail "claimed owner's teardown failed after the stale record: $(cat "$dir/stderr")"
+  assert_absent "$dir/home/state/$owner.meta" "claimed owner's teardown left its record"
+  assert_absent "$dir/pool/1/.fm-slot-owner" "claimed owner's teardown left its spent claim"
+  grep -Fq "treehouse <return>" "$dir/runtime.log" \
+    || fail "claimed owner's teardown did not return its slot: $(cat "$dir/runtime.log")"
+
+  # Owner first, while the stale record still names the slot: the claim proves
+  # the slot is the owner's, so it returns the slot normally and leaves the
+  # stale record for its own cleanup.
+  dir=$(make_case slot-claimed-collision-owner-first)
+  mark_case_as_treehouse_pool "$dir"
+  write_slot_record "$dir" "$stale"
+  write_slot_record "$dir" "$owner"
+  claim_pool_slot "$dir" "$owner"
+  run_case_capture "$dir" "$owner"
+  [ "$RUN_RC" -eq 0 ] || fail "claimed owner refused because a stale record names its slot: $(cat "$dir/stderr")"
+  assert_absent "$dir/home/state/$owner.meta" "claimed owner's teardown left its record"
+  assert_present "$dir/home/state/$stale.meta" "claimed owner's teardown removed the stale record"
+  assert_absent "$dir/pool/1/.fm-slot-owner" "claimed owner's teardown left its spent claim"
+  grep -Fq "treehouse <return>" "$dir/runtime.log" \
+    || fail "claimed owner's teardown did not return its slot: $(cat "$dir/runtime.log")"
+  assert_contains "$(cat "$dir/stderr")" "$stale" \
+    "the owner's teardown should name the stale record that also names its slot"
+
+  # Three records on one slot, the claim naming one of them: neither stale
+  # record blocks the other, and the owner still returns the slot last.
+  dir=$(make_case slot-claimed-collision-three)
+  mark_case_as_treehouse_pool "$dir"
+  write_slot_record "$dir" scout-old
+  write_slot_record "$dir" kanban-old
+  write_slot_record "$dir" "$owner"
+  claim_pool_slot "$dir" "$owner"
+  ( cd "$dir/worktree" && exec sleep 30 ) &
+  worker=$!
+  run_case_capture "$dir" scout-old
+  [ "$RUN_RC" -eq 0 ] || fail "first of two stale records refused: $(cat "$dir/stderr")"
+  assert_reassigned_slot_left_alone "$dir" scout-old "$owner" "first of two stale records"
+  run_case_capture "$dir" kanban-old
+  [ "$RUN_RC" -eq 0 ] || fail "second of two stale records refused: $(cat "$dir/stderr")"
+  assert_reassigned_slot_left_alone "$dir" kanban-old "$owner" "second of two stale records"
+  kill -0 "$worker" 2>/dev/null || fail "stale-record teardowns killed the claimed owner's worker"
+  assert_present "$dir/worktree/sentinel" "stale-record teardowns reset the claimed owner's copy"
+  kill "$worker" 2>/dev/null || true
+  wait "$worker" 2>/dev/null || true
+  run_case_capture "$dir" "$owner"
+  [ "$RUN_RC" -eq 0 ] || fail "claimed owner's teardown failed after two stale records: $(cat "$dir/stderr")"
+  grep -Fq "treehouse <return>" "$dir/runtime.log" \
+    || fail "claimed owner's teardown did not return its slot: $(cat "$dir/runtime.log")"
+
+  pass "fm-teardown: a slot claim naming one of two colliding records cleans up the stale one and lets the owner return the slot"
+}
+
+test_claimed_slot_collision_still_refuses_without_a_claim_naming_either() {
+  local dir a=first-task b=second-task id
+
+  # The claim names a third task neither record belongs to, or cannot be read:
+  # nothing proves which record is stale, so both still refuse exactly as before.
+  for shape in neither unreadable; do
+    dir=$(make_case "slot-claimed-collision-$shape")
+    mark_case_as_treehouse_pool "$dir"
+    write_slot_record "$dir" "$a"
+    write_slot_record "$dir" "$b"
+    case "$shape" in
+      neither) claim_pool_slot "$dir" third-task ;;
+      unreadable) printf 'not-a-claim\n' > "$dir/pool/1/.fm-slot-owner" ;;
+    esac
+    for id in "$a" "$b"; do
+      assert_refused_without_mutation "$dir" "$id" "claim naming $shape, tearing down $id"
+      assert_present "$dir/home/state/$a.meta" "claim naming $shape: $a's record removed"
+      assert_present "$dir/home/state/$b.meta" "claim naming $shape: $b's record removed"
+      assert_present "$dir/pool/1/.fm-slot-owner" "claim naming $shape: the slot claim was removed"
+      assert_contains "$(cat "$dir/stderr")" "Returning that pool slot would kill" \
+        "claim naming $shape should refuse with the collision message"
+    done
+  done
+
+  pass "fm-teardown: two records on one slot still refuse when the claim names neither or cannot be read"
+}
+
 # The tmux shim used by the endpoint-close tests below: every subcommand
 # reaches the real isolated server, so presence is always read from real tmux.
 # When FM_TEST_BLOCK_KILL is set, `kill-window` alone fails without forwarding,
@@ -1387,6 +1509,8 @@ test_cross_home_pool_slot_collision_refuses
 test_sole_slot_record_still_tears_down
 test_reassigned_pool_slot_finishes_own_cleanup_without_touching_the_slot
 test_own_and_absent_slot_claims_still_tear_down
+test_claimed_slot_collision_tears_down_each_record_by_the_claim
+test_claimed_slot_collision_still_refuses_without_a_claim_naming_either
 test_recorded_endpoint_that_changed_directory_still_tears_down
 test_project_lock_anchors_at_the_local_root_across_home_layouts
 test_remote_seeded_home_returns_its_uncontested_slot

@@ -86,7 +86,12 @@
 # cleanup step, teardown verifies record exclusivity: no OTHER task record in
 # this home or any locally registered Firstmate home may name the same live path
 # in its worktree= or home=. One live path with two task records is the reuse
-# collision itself, whichever record is stale.
+# collision itself, whichever record is stale, and refuses - unless the slot's
+# owner claim (below) names this record or one of the others. That claim settles
+# which records are stale: the claimed owner tears down normally, and every other
+# record takes the reassigned-slot path below, so a returned-then-retaken slot
+# never strands both records. A claim naming neither record, or one that cannot
+# be read, still refuses.
 # That scan alone cannot prove THIS record is the current owner, because the task
 # that took the slot next may leave no record it can reach - its own worker may
 # have exited and its record been cleaned up, or it may live in a home this
@@ -2269,9 +2274,15 @@ collect_local_firstmate_states() {
   done
 }
 
+# Record exclusivity for one slot. Another record naming the same slot is the
+# reuse collision and refuses, unless the slot's owner claim names this record
+# or one of the colliding records: the claim then settles which records are
+# stale, and require_owned_worktree_slot_record gives the stale ones their
+# reassigned-slot path while the claimed owner tears down normally.
 require_exclusive_worktree_slot_record() {
   local record_meta=$1 record_id=$2 record_state=$3 worktree=$4
   local slot state_dir other other_id field other_path other_slot
+  local first_id='' first_field='' colliders='|'
   slot=$(canonical_existing_dir "$worktree") || return 0
   collect_local_firstmate_states "$record_state" || return 1
   for state_dir in "${TREEHOUSE_OWNER_STATES[@]}"; do
@@ -2284,13 +2295,31 @@ require_exclusive_worktree_slot_record() {
         [ -n "$other_path" ] || continue
         other_slot=$(canonical_existing_dir "$other_path") || continue
         [ "$other_slot" = "$slot" ] || continue
-        echo "REFUSED: task $record_id's recorded worktree $slot is also task $other_id's recorded $field." >&2
-        echo "Returning that pool slot would kill $other_id's processes and reset its copy, so nothing was changed - not even with --force." >&2
-        echo "Reconcile whichever record is wrong (bin/fm-crew-state.sh $record_id; bin/fm-crew-state.sh $other_id), then re-run teardown." >&2
-        return 1
+        [ -n "$first_id" ] || { first_id=$other_id; first_field=$field; }
+        colliders="$colliders$other_id|"
+        break
       done
     done
   done
+  [ -n "$first_id" ] || return 0
+  fm_treehouse_slot_owner_state "$slot" "$record_id"
+  case "$FM_TREEHOUSE_SLOT_OWNER" in
+    mine)
+      other_id=${colliders#|}
+      other_id=${other_id%|}
+      echo "note: task $record_id's recorded worktree $slot is also named by stale record(s) ${other_id//|/, }, but the slot's claim names $record_id, so it is returned as $record_id's." >&2
+      return 0
+      ;;
+    other)
+      case "$colliders" in
+        *"|$FM_TREEHOUSE_SLOT_OWNER_ID|"*) return 0 ;;
+      esac
+      ;;
+  esac
+  echo "REFUSED: task $record_id's recorded worktree $slot is also task $first_id's recorded $first_field." >&2
+  echo "Returning that pool slot would kill $first_id's processes and reset its copy, so nothing was changed - not even with --force." >&2
+  echo "Reconcile whichever record is wrong (bin/fm-crew-state.sh $record_id; bin/fm-crew-state.sh $first_id), then re-run teardown." >&2
+  return 1
 }
 
 require_exclusive_task_worktree_slot() {
